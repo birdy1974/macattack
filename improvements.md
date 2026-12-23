@@ -1,3 +1,8 @@
+2026-12-23
+- also check how many parallel streams the portal/Mac address can handle ( check https://github.com/ahXN00/OwnTV for ideas of the code)
+- 
+
+
 2026-10-03
 - check and confirm if "Only keep MACs expiring on or after" check is done on final "expire date"
 - user should be able to change the order of the "📋 Output Fields" with drag and drop of the field names
