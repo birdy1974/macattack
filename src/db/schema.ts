@@ -164,6 +164,11 @@ export const scanResults = pgTable("scan_results", {
   qualityTrend: text("quality_trend"), // improving | stable | degrading | insufficient_data
   /** Per-genre summary of the measurement (genre aggregation, Wave 3). */
   qualityGenreSummary: jsonb("quality_genre_summary").$type<unknown>(),
+  // Measured simultaneous-stream capacity (OwnTV multiview-style 1→4 ramp):
+  // how many live streams this one MAC/portal actually sustained at once.
+  qualityParallelStreams: integer("quality_parallel_streams"), // sustained count
+  qualityParallelStreamsTested: integer("quality_parallel_streams_tested"), // ceiling attempted (≤4)
+  qualityParallelProbe: jsonb("quality_parallel_probe").$type<unknown>(), // full ramp evidence
 
   rawData: jsonb("raw_data"),
   foundAt: timestamp("found_at").defaultNow().notNull(),

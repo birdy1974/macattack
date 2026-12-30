@@ -122,6 +122,7 @@ export async function GET(request: NextRequest) {
       qualityEwma: "Stream Score EWMA (history)",
       qualityTrend: "Stream Score Trend (history)",
       qualityGenres: "Stream Quality by Genre (measured)",
+      qualityParallelStreams: "Parallel Streams Sustained (measured)",
       protocol: "Account Protocol",
       tariffPlan: "Tariff Plan",
       maxConnections: "Max Connections",
@@ -165,6 +166,27 @@ export async function GET(request: NextRequest) {
       return "";
     };
 
+    // Measured simultaneous-stream capacity: flat columns first, falling back
+    // to the parallelStreams section of the stored report for older rows.
+    const parallelStreamsOf = (
+      result: (typeof results)[0]
+    ): { sustained: number; tested: number } | null => {
+      if (result.qualityParallelStreams !== null && result.qualityParallelStreams !== undefined) {
+        return {
+          sustained: result.qualityParallelStreams,
+          tested: result.qualityParallelStreamsTested ?? 0,
+        };
+      }
+      const report = result.qualityReport as
+        | { parallelStreams?: { measured?: boolean; maxSustained?: number | null; target?: number } | null }
+        | null;
+      const parallel = report?.parallelStreams;
+      if (parallel?.measured && parallel.maxSustained !== null && parallel.maxSustained !== undefined) {
+        return { sustained: parallel.maxSustained, tested: parallel.target ?? 0 };
+      }
+      return null;
+    };
+
     const getFieldValue = (
       result: (typeof results)[0],
       field: string
@@ -198,7 +220,11 @@ export async function GET(request: NextRequest) {
               result.qualityChannelsProbed !== null && result.qualityChannelsProbed !== undefined
                 ? ` · ${result.qualityChannelsPlayable ?? 0}/${result.qualityChannelsProbed} playable`
                 : "";
-            return `${portalLabel} · Streams: ${result.qualityVerdict}${scorePart} · ${resPart}${speedPart}${chPart}`;
+            const parallel = parallelStreamsOf(result);
+            const parPart = parallel
+              ? ` · ${parallel.sustained}/${parallel.tested} parallel streams`
+              : "";
+            return `${portalLabel} · Streams: ${result.qualityVerdict}${scorePart} · ${resPart}${speedPart}${chPart}${parPart}`;
           }
           return `${portalLabel} · Streams not measured`;
         }
@@ -299,6 +325,10 @@ export async function GET(request: NextRequest) {
                 `${group.genreTitle}: ${group.averageOverall ?? "—"}/10 (${group.channelsPlayable}/${group.channelsProbed} playable)`
             )
             .join(" · ");
+        }
+        case "qualityParallelStreams": {
+          const parallel = parallelStreamsOf(result);
+          return parallel ? `${parallel.sustained}/${parallel.tested} sustained` : "";
         }
         case "protocol":
           return result.protocol || "stalker";

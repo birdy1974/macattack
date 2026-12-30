@@ -66,6 +66,8 @@ export interface StalkerStreamLink {
   channel: StalkerChannel;
   url: string | null;
   error: string | null;
+  /** HTTP status from the create_link call when one was made (e.g. 458/429). */
+  statusCode?: number | null;
 }
 
 const DEFAULT_TIMEOUT_MS = 8000;
@@ -517,6 +519,7 @@ export async function stalkerResolveStream(
       channel,
       url: direct,
       error: response.error || "create_link failed",
+      statusCode: response.statusCode,
     };
   }
 
@@ -525,11 +528,27 @@ export async function stalkerResolveStream(
     pickString(payload ?? {}, ["cmd", "url", "link", "stream_url"]) ||
     null;
   const url = extractStreamUrl(resolved) ?? direct;
+  // Portals that demand a temporary link often answer HTTP 200 with a js.error
+  // payload (e.g. a connection-limit refusal). Surface it instead of silently
+  // falling back to the direct cmd URL when a real link was required.
+  const payloadError = pickString(payload ?? {}, ["error"]);
+  if (!url) {
+    return {
+      channel,
+      url: null,
+      error: payloadError || "create_link returned no playable URL",
+      statusCode: response.statusCode,
+    };
+  }
+  if (requiresLink && payloadError && !resolved) {
+    return { channel, url: null, error: payloadError, statusCode: response.statusCode };
+  }
 
   return {
     channel,
     url,
-    error: url ? null : "create_link returned no playable URL",
+    error: null,
+    statusCode: response.statusCode,
   };
 }
 

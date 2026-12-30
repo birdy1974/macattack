@@ -119,6 +119,9 @@ interface ScanResult {
     channelsPlayable: number;
     averageOverall: number | null;
   }> | null;
+  qualityParallelStreams?: number | null;
+  qualityParallelStreamsTested?: number | null;
+  qualityParallelProbe?: ParallelStreamsSummary | null;
   protocol?: string | null;
   timezone: string | null;
   portalOnline: string | null;
@@ -177,8 +180,41 @@ interface StreamQualityChannelSummary {
   } | null;
 }
 
+/** Measured simultaneous-stream capacity (see src/lib/parallel-streams.ts). */
+interface ParallelStreamsSummary {
+  measured: boolean;
+  maxSustained: number | null;
+  target: number;
+  declaredMax: number | null;
+  opened: number;
+  stoppedBy: string;
+  degradedAt: number | null;
+  throttled: boolean;
+  paceMs: number;
+  sampleMs: number;
+  summary: string;
+  notes: string[];
+  attempts: Array<{
+    opened: number;
+    sustained: number;
+    throttleDetected: boolean;
+    refusal: string | null;
+    streams: Array<{
+      tile: number;
+      channelName: string;
+      status: string;
+      httpStatus: number | null;
+      sustainedMbps: number | null;
+      requiredMbps: number | null;
+      sustained: boolean;
+      error: string | null;
+    }>;
+  }>;
+}
+
 interface StreamQualityReportSummary {
   catchUp?: CatchUpVerification;
+  parallelStreams?: ParallelStreamsSummary | null;
   measuredAt: string;
   portal: { channelListSource: string; channelsListed: number; linksResolved: number; linksFailed: number };
   channels: StreamQualityChannelSummary[];
@@ -240,6 +276,7 @@ const AVAILABLE_FIELDS = [
   { key: "qualityEwma", label: "Stream Score EWMA (history)", default: false },
   { key: "qualityTrend", label: "Stream Score Trend (history)", default: false },
   { key: "qualityGenres", label: "Stream Quality by Genre (measured)", default: false },
+  { key: "qualityParallelStreams", label: "Parallel Streams Sustained (measured)", default: true },
   { key: "protocol", label: "Account Protocol", default: false },
   { key: "tariffPlan", label: "Tariff Plan", default: true },
   { key: "maxConnections", label: "Max Connections", default: true },
@@ -1226,7 +1263,11 @@ export default function MacAttackPage() {
           result.qualityChannelsProbed != null
             ? ` · ${result.qualityChannelsPlayable ?? 0}/${result.qualityChannelsProbed} playable`
             : "";
-        return `${portalLabel} · Streams: ${result.qualityVerdict}${scorePart} · ${resPart}${speedPart}${chPart}`;
+        const parPart =
+          result.qualityParallelStreams != null
+            ? ` · ${result.qualityParallelStreams}/${result.qualityParallelStreamsTested ?? "?"} parallel streams`
+            : "";
+        return `${portalLabel} · Streams: ${result.qualityVerdict}${scorePart} · ${resPart}${speedPart}${chPart}${parPart}`;
       }
       return `${portalLabel} · Streams not measured`;
     }
@@ -1301,6 +1342,12 @@ export default function MacAttackPage() {
             `${group.genreTitle}: ${group.averageOverall ?? "—"}/10 (${group.channelsPlayable}/${group.channelsProbed} playable)`
         )
         .join(" · ");
+    }
+    if (field === "qualityParallelStreams") {
+      if (result.qualityParallelStreams != null) {
+        return `${result.qualityParallelStreams}/${result.qualityParallelStreamsTested ?? "?"} sustained`;
+      }
+      return result.qualityParallelProbe?.summary ?? "—";
     }
     if (field === "protocol") {
       return result.protocol || "stalker";
@@ -1420,6 +1467,9 @@ export default function MacAttackPage() {
         qualityCatchUpStatus?: string | null;
         qualityCatchUpSummary?: CatchUpVerification | null;
         qualityGenreSummary?: ScanResult["qualityGenreSummary"];
+        qualityParallelStreams?: number | null;
+        qualityParallelStreamsTested?: number | null;
+        qualityParallelProbe?: ParallelStreamsSummary | null;
         qualityReport?: StreamQualityReportSummary | null;
       };
       if (generation !== resultGeneration.current) return;
@@ -1451,6 +1501,9 @@ export default function MacAttackPage() {
                 qualityCatchUpStatus: data.qualityCatchUpStatus !== undefined ? data.qualityCatchUpStatus : result.qualityCatchUpStatus,
                 qualityCatchUpSummary: data.qualityCatchUpSummary !== undefined ? data.qualityCatchUpSummary : result.qualityCatchUpSummary,
                 qualityGenreSummary: data.qualityGenreSummary !== undefined ? data.qualityGenreSummary : result.qualityGenreSummary,
+                qualityParallelStreams: data.qualityParallelStreams !== undefined ? data.qualityParallelStreams : result.qualityParallelStreams,
+                qualityParallelStreamsTested: data.qualityParallelStreamsTested !== undefined ? data.qualityParallelStreamsTested : result.qualityParallelStreamsTested,
+                qualityParallelProbe: data.qualityParallelProbe !== undefined ? data.qualityParallelProbe : result.qualityParallelProbe,
               }
             : result
         )
@@ -3811,7 +3864,8 @@ export default function MacAttackPage() {
                                           </p>
                                           <p className="text-xs text-gray-400 mt-0.5">
                                             Probe of the channels this MAC can open: throughput vs. required bitrate,
-                                            resolution/codec, and transport-stream stability.
+                                            resolution/codec, transport-stream stability, and how many live streams
+                                            it can hold open at the same time (paced 1→4 ramp).
                                           </p>
                                         </div>
                                         <div className="flex flex-wrap gap-2">
@@ -3980,6 +4034,20 @@ export default function MacAttackPage() {
                                           {result.qualityTrend === "degrading" && (
                                             <span className="px-2 py-0.5 rounded border border-orange-900 text-orange-200">
                                               ↘ degrading vs its own history
+                                            </span>
+                                          )}
+                                          {result.qualityParallelStreams != null && (
+                                            <span
+                                              className={`px-2 py-0.5 rounded border ${
+                                                result.qualityParallelStreams >= (result.qualityParallelStreamsTested ?? 0)
+                                                  ? "border-green-900 bg-green-950/30 text-green-200"
+                                                  : result.qualityParallelStreams <= 1
+                                                    ? "border-orange-900 bg-orange-950/30 text-orange-200"
+                                                    : "border-yellow-900 bg-yellow-950/30 text-yellow-200"
+                                              }`}
+                                              title={result.qualityParallelProbe?.summary ?? "Simultaneous streams this MAC sustained in the 1→4 ramp"}
+                                            >
+                                              ⛶ {result.qualityParallelStreams}/{result.qualityParallelStreamsTested ?? "?"} parallel streams sustained
                                             </span>
                                           )}
                                         </div>
@@ -4203,6 +4271,35 @@ export default function MacAttackPage() {
                                                   </li>
                                                 ))}
                                               </ul>
+                                            </div>
+                                          )}
+                                          {qualityDetailByResult[result.id].parallelStreams && (
+                                            <div className="rounded-lg border border-cyan-900/60 p-3 text-xs space-y-2">
+                                              <p className="font-semibold text-cyan-200">Parallel streams (simultaneous tiles)</p>
+                                              <p className="text-gray-400">
+                                                {qualityDetailByResult[result.id].parallelStreams!.summary}
+                                                {qualityDetailByResult[result.id].parallelStreams!.declaredMax != null
+                                                  ? ` · portal declared max ${qualityDetailByResult[result.id].parallelStreams!.declaredMax}`
+                                                  : ""}
+                                                {" · "}paced {qualityDetailByResult[result.id].parallelStreams!.paceMs} ms between opens,{" "}
+                                                {(qualityDetailByResult[result.id].parallelStreams!.sampleMs / 1000).toFixed(0)}s concurrent sample per step.
+                                              </p>
+                                              <ul className="space-y-1 text-gray-400">
+                                                {qualityDetailByResult[result.id].parallelStreams!.attempts.map((attempt, attemptIndex) => (
+                                                  <li key={attemptIndex}>
+                                                    <span className="text-gray-200">
+                                                      {attempt.opened} open → {attempt.sustained} sustained
+                                                    </span>
+                                                    {attempt.refusal ? ` · refused: ${attempt.refusal}` : ""}
+                                                    {attempt.streams.length > 0
+                                                      ? ` (${attempt.streams.map((s) => `${s.channelName}: ${s.sustained ? "ok" : s.error ?? s.status}`).join("; ")})`
+                                                      : ""}
+                                                  </li>
+                                                ))}
+                                              </ul>
+                                              {qualityDetailByResult[result.id].parallelStreams!.notes.slice(1).map((note) => (
+                                                <p key={note} className="text-gray-500">{note}</p>
+                                              ))}
                                             </div>
                                           )}
                                           <ul className="list-disc pl-5 space-y-0.5 text-xs text-gray-500">

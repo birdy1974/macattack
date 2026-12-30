@@ -352,7 +352,10 @@ The report separates portal responsiveness from actual stream delivery:
   it lists the portal's channels, resolves real stream URLs with `create_link`, and probes either the channels named
   in the watch list (see step 8) or a genre-spread sample of those streams. It measures sustained throughput vs. the bitrate the stream needs, the variant
   ladder (resolution/codec/bandwidth), time to first media byte (request → first byte of the stream; for HLS, the first segment), HLS segment transfer time vs. segment duration (can the connection
-  keep up with real time?), MPEG-TS continuity-counter errors and scrambled packets, and DRM.
+  keep up with real time?), MPEG-TS continuity-counter errors and scrambled packets, and DRM. It also measures
+  **parallel stream capacity**: a paced ramp opens 1→4 distinct live streams at once (inspired by OwnTV's
+  multiview tiles) and reports how many the MAC/portal actually sustained — honouring the portal's declared
+  `max_connections` when present and stopping immediately on an HTTP 458/429 refusal or bitrate degradation.
 - The result is a **speed / picture-quality / stability / overall score (0–10) with a verdict**, stored per
   result and exportable (`Stream Quality Verdict`, `Stream Quality Score`, …). Every report lists what it
   does **not** establish: it is a short sample from the scanner host, no video is decoded (so picture
@@ -663,6 +666,7 @@ whether writes are falling back to `/tmp`.
 │       ├── proxy.ts           # proxy parsing/validation + CONNECT tunnels
 │       ├── user-agents.ts     # UA rotation candidates + per-host memory
 │       ├── parallel.ts        # capped concurrency + per-host rate limiter
+│       ├── parallel-streams.ts # simultaneous-stream capacity ramp (1→4 tiles)
 │       ├── label-mismatch.ts  # "4K" label vs. measured reality
 │       ├── ffmpeg-tools.ts    # FFmpeg analysis, VAAPI attempt + software fallback
 │       ├── csv.ts             # RFC 4180 CSV writing; headers stay comma-free (tested)
