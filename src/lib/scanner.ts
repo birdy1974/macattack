@@ -1921,6 +1921,9 @@ export async function startScan(jobId: number, skipVerification: boolean = false
                 thumbnails: qualityCheck.thumbnails,
                 checkCatchUp: qualityCheck.catchUp,
                 concurrency: qualityCheck.concurrency,
+                // Honour the portal's declared limit as the parallel-stream
+                // probe budget (unknown/0 → full 1→4 ramp, provider is backstop).
+                declaredMaxConnections: extractedFields.maxConnections,
               });
 
               for (const line of formatMacQualityLog(qualityReport)) {
@@ -1962,6 +1965,11 @@ export async function startScan(jobId: number, skipVerification: boolean = false
                 qualityEwma: ewma,
                 qualityTrend: trend,
                 qualityGenreSummary: qualityReport.genreGroups,
+                qualityParallelStreams: qualityReport.parallelStreams?.measured
+                  ? qualityReport.parallelStreams.maxSustained
+                  : null,
+                qualityParallelStreamsTested: qualityReport.parallelStreams?.target ?? null,
+                qualityParallelProbe: qualityReport.parallelStreams ?? null,
               });
 
               if (degradation.degraded) {

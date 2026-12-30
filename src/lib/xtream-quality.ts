@@ -21,6 +21,7 @@ import {
 } from "@/lib/thumbnail-report";
 import { detectLabelMismatch } from "@/lib/label-mismatch";
 import { pMapLimit } from "@/lib/parallel";
+import { measureParallelCapacity, DEFAULT_PARALLEL_PACE_MS, DEFAULT_PARALLEL_SAMPLE_MS } from "@/lib/parallel-streams";
 import {
   parseXtreamUrl,
   xtreamAccount,
@@ -45,6 +46,12 @@ export interface XtreamQualityOptions {
   thumbnails?: boolean;
   checkCatchUp?: boolean;
   concurrency?: number;
+  /** Run the parallel-stream capacity ramp (default true). */
+  parallelStreams?: boolean;
+  /** Pacing between stream opens (default 600 ms). */
+  parallelPaceMs?: number;
+  /** Media sample window per concurrent ramp step (default 3000 ms). */
+  parallelSampleMs?: number;
 }
 
 export interface XtreamAccountSummary {
@@ -213,6 +220,32 @@ export async function checkXtreamAccountQuality(
 
   const catchUp = await verifyXtreamCatchUp(credentials, streams, categories, login.serverInfo, options);
 
+  // ── parallel stream capacity (OwnTV multiview-style simultaneous tiles) ───
+  // Same paced 1→4 ramp as the Stalker path, using direct /live/ URLs. The
+  // panel's declared max_connections is honoured as the budget; Xtream panels
+  // answer excess opens with HTTP 458, which the ramp treats as a refusal.
+  let parallel: import("@/lib/parallel-streams").ParallelStreamCapacity | null = null;
+  if (options.parallelStreams !== false && streams.length > 0) {
+    const seen = new Set<string>();
+    const ordered = [...selection, ...streams].filter((stream) => {
+      if (seen.has(stream.id)) return false;
+      seen.add(stream.id);
+      return true;
+    });
+    parallel = await measureParallelCapacity({
+      candidates: ordered.slice(0, 8).map((stream) => ({
+        name: stream.name,
+        resolve: async () => ({ url: xtreamStreamUrl(credentials, stream.id, "ts"), error: null }),
+      })),
+      declaredMax: login.account.maxConnections,
+      paceMs: options.parallelPaceMs ?? DEFAULT_PARALLEL_PACE_MS,
+      sampleMs: options.parallelSampleMs ?? DEFAULT_PARALLEL_SAMPLE_MS,
+      headers: { "User-Agent": "VLC/3.0.20 LibVLC/3.0.20" },
+      timeoutMs: Math.max(options.timeoutMs ?? 8000, 8000),
+      signal: options.signal,
+    });
+  }
+
   const aggregate = aggregateChannels(channels);
   aggregate.labelMismatches = channels.filter((channel) => channel.labelMismatch).length;
 
@@ -225,6 +258,7 @@ export async function checkXtreamAccountQuality(
   if ((catchUp.advertisedChannels ?? 0) > 0) {
     notes.push(`Catch-up: ${catchUp.channels?.filter((c) => c.status === "playable").length ?? 0}/${catchUp.advertisedChannels} advertised channels have playable archive media; see the saved channel/genre inventory`);
   }
+  if (parallel) notes.push(`Parallel streams: ${parallel.summary}`);
 
   const report: MacStreamQualityReport = {
     version: 2,
@@ -247,12 +281,14 @@ export async function checkXtreamAccountQuality(
     genreGroups: [],
     catchUp,
     thumbnails: await summariseThumbnails(thumbnailsEnabled, captureThumbnails, thumbnails),
+    parallelStreams: parallel,
     aggregate,
     notes,
     limitations: [
       "Measured from the scanner host's network, not the viewer's device, Wi-Fi or ISP route.",
       `Only ${channelsToProbe} stream(s) were sampled for a few seconds each — peak-hour congestion is not covered.`,
       "Catch-up checks sample up to 3 advertised channels across categories. Archive URL + media does not prove broadcast time/content or full retention. Panels without timezone metadata use UTC.",
+      "Parallel stream capacity is a short, paced 1→4 simultaneous-play probe of distinct streams from the scanner host; a panel could still throttle longer sessions, another device or peak-hour viewing.",
     ],
   };
 

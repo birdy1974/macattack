@@ -1,5 +1,5 @@
 2026-12-23
-- also check how many parallel streams the portal/Mac address can handle ( check https://github.com/ahXN00/OwnTV for ideas of the code)
+- also check how many parallel streams the portal/Mac address can handle ( check https://github.com/ahXN00/OwnTV for ideas of the code) — done: paced 1→4 simultaneous-stream ramp (src/lib/parallel-streams.ts), honours declared max_connections, stops on HTTP 458/429 or bitrate degradation; result shown as “N/4 parallel streams sustained” in the results table, quality detail panel, scan log and CSV/TXT/JSON export (Stalker + Xtream)
 - 
 
 

@@ -54,6 +54,17 @@ import {
   parsePortalDate,
 } from "../src/lib/portal-result-fields";
 import { expiryPassesFilter, isUnlimitedDate, parseStalkerDate } from "../src/lib/filters";
+import {
+  declaredConnectionLimit,
+  formatParallelStreams,
+  isConnectionLimitRefusal,
+  isThrottleSignal,
+  measureParallelCapacity,
+  parallelTargetLimit,
+  streamSustained,
+  type ParallelStreamCapacity,
+} from "../src/lib/parallel-streams";
+import { createServer } from "node:http";
 
 let passed = 0;
 let failed = 0;
@@ -967,6 +978,169 @@ section("Stalker expire date extraction (from `phone` field)");
     "expire filter accepts human-readable future `phone` date",
     expiryPassesFilter({ enabled: true, minDate: "2027-01-01", includeUnlimited: false }, "March 15, 2027, 2:30 pm").pass
   );
+}
+
+// ============================================================================
+// 9. PARALLEL STREAM CAPACITY (OwnTV multiview-style 1→4 ramp)
+// ============================================================================
+section("Parallel stream capacity policy");
+{
+  check("declared limit parses integers", declaredConnectionLimit("2") === 2 && declaredConnectionLimit(3) === 3);
+  check("declared limit treats 0 as unknown", declaredConnectionLimit(0) === null && declaredConnectionLimit("0") === null);
+  check("declared limit rejects garbage", declaredConnectionLimit("abc") === null && declaredConnectionLimit("") === null && declaredConnectionLimit(null) === null && declaredConnectionLimit(undefined) === null);
+  check("declared limit rejects negatives and fractions", declaredConnectionLimit(-1) === null && declaredConnectionLimit("2.5") === null);
+
+  check("target defaults to the 4-tile multiview ceiling", parallelTargetLimit(null) === 4 && parallelTargetLimit(0) === 4);
+  check("target honours a declared limit of 1", parallelTargetLimit("1") === 1);
+  check("target honours a declared limit of 2", parallelTargetLimit(2) === 2);
+  check("target never exceeds 4 even when declared higher", parallelTargetLimit("10") === 4);
+  check("target honours an explicit smaller ceiling", parallelTargetLimit(null, 2) === 2 && parallelTargetLimit("3", 2) === 2);
+
+  check("HTTP 458 is a connection-limit refusal", isConnectionLimitRefusal("HTTP 458"));
+  check("HTTP 429 is a connection-limit refusal", isConnectionLimitRefusal("HTTP 429 Too Many Requests"));
+  check("max-connections wording is a refusal", isConnectionLimitRefusal("Max connections exceeded for this account"));
+  check("too-many-streams wording is a refusal", isConnectionLimitRefusal("Too many streams on this device"));
+  check("HTTP 500 is not a refusal but is a throttle signal", !isConnectionLimitRefusal("HTTP 500") && isThrottleSignal("HTTP 500"));
+  check("socket hang up is a throttle signal, not a refusal", isThrottleSignal("socket hang up") && !isConnectionLimitRefusal("socket hang up"));
+  check("a clean error is neither", !isConnectionLimitRefusal("HTTP 404") && !isThrottleSignal("HTTP 404"));
+
+  const probe = (overrides: Partial<StreamProbeResult>): StreamProbeResult =>
+    ({
+      url: "http://example.com/live.ts",
+      finalUrl: "http://example.com/live.ts",
+      redirectChain: [],
+      status: "measured",
+      httpStatus: 200,
+      contentType: "video/mp2t",
+      container: "mpegts",
+      requiredMbps: 4,
+      requiredMbpsSource: "segment-mean",
+      sustainedMbps: 4,
+      peakMbps: 4,
+      minSampleMbps: 4,
+      throughputCoefficientOfVariation: 0.02,
+      throughputSamples: [],
+      maxGapMs: 0,
+      sampleWindowMs: 3000,
+      bytesRead: 1_500_000,
+      timings: { dnsMs: 1, tcpMs: 2, tlsMs: 3, ttfbMs: 10, firstByteMs: 10, firstMediaByteMs: 10 },
+      hls: null,
+      ts: null,
+      resolution: null,
+      videoCodec: null,
+      audioCodec: null,
+      drm: null,
+      retryCount: 0,
+      protocol: "http",
+      viaProxy: null,
+      errors: [],
+      warnings: [],
+      notes: [],
+      measuredAt: new Date().toISOString(),
+      ...overrides,
+    }) satisfies StreamProbeResult;
+
+  check("a stream at its required bitrate sustains", streamSustained(probe({})));
+  check("a stream within 15% of required still sustains", streamSustained(probe({ sustainedMbps: 3.5 })));
+  check("a stream below 85% of required does not sustain", !streamSustained(probe({ sustainedMbps: 3 })));
+  check("an unplayable probe never sustains", !streamSustained(probe({ status: "unplayable" })));
+  check("zero bytes never sustains", !streamSustained(probe({ bytesRead: 0 })));
+  check("unknown required bitrate sustains on delivered throughput", streamSustained(probe({ requiredMbps: null, sustainedMbps: 2 })));
+
+  const capacity: ParallelStreamCapacity = {
+    measured: true,
+    maxSustained: 3,
+    target: 4,
+    declaredMax: 2,
+    opened: 4,
+    stoppedBy: "portal_refusal",
+    degradedAt: null,
+    throttled: true,
+    paceMs: 600,
+    sampleMs: 3000,
+    attempts: [],
+    notes: [],
+    summary: "",
+  };
+  const summary = formatParallelStreams(capacity);
+  check("summary reports sustained/target plus declared max and refusal", summary.includes("3/4") && summary.includes("declared max 2") && summary.includes("refused"), summary);
+  check("unmeasured capacity formats honestly", formatParallelStreams(null) === "not measured" && formatParallelStreams({ ...capacity, measured: false }) === "not measured");
+}
+
+section("Parallel stream capacity ramp (local server)");
+{
+  // Fake live TS source with a configurable concurrent-connection cap: beyond
+  // the cap the server answers HTTP 458, like an Xtream panel at max_connections.
+  let cap = 2;
+  let active = 0;
+  const chunk = Buffer.alloc(188 * 10);
+  for (let i = 0; i < chunk.length; i += 188) chunk[i] = 0x47;
+  const server = createServer((req, res) => {
+    void req;
+    if (active >= cap) {
+      res.writeHead(458, { "Content-Type": "text/plain" });
+      res.end("max connections");
+      return;
+    }
+    active += 1;
+    res.writeHead(200, { "Content-Type": "video/mp2t" });
+    const timer = setInterval(() => {
+      if (!res.destroyed) res.write(chunk);
+    }, 20);
+    const cleanup = () => {
+      clearInterval(timer);
+      active = Math.max(0, active - 1);
+    };
+    res.on("close", cleanup);
+    res.on("error", cleanup);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  const port = typeof address === "object" && address ? address.port : 0;
+  const urlFor = (n: number) => `http://127.0.0.1:${port}/s${n}.ts`;
+  const candidates = [1, 2, 3, 4, 5].map((n) => ({
+    name: `Ch${n}`,
+    resolve: async () => ({ url: urlFor(n), error: null }),
+  }));
+
+  try {
+    // No declared limit, server caps at 2 concurrent: ramp must stop at 2 with
+    // a portal refusal recorded, never silently claim 4.
+    const capped = await measureParallelCapacity({ candidates, paceMs: 0, sampleMs: 2000, timeoutMs: 5000 });
+    check("ramp measures the server cap of 2", capped.measured && capped.maxSustained === 2, JSON.stringify(capped.attempts.map((a) => `${a.sustained}/${a.opened}`)));
+    check("ramp stop reason is a portal refusal at the cap", capped.stoppedBy === "portal_refusal" && capped.throttled, capped.stoppedBy);
+    check("ramp summary is honest about the cap", capped.summary.includes("2/4"), capped.summary);
+
+    // Declared max_connections=1: the budget must keep the ramp at one tile.
+    cap = 10;
+    const declared = await measureParallelCapacity({ candidates, declaredMax: "1", paceMs: 0, sampleMs: 2000, timeoutMs: 5000 });
+    check("declared limit of 1 keeps the ramp at a single stream", declared.target === 1 && declared.maxSustained === 1, declared.summary);
+    check("declared-limit run stops as declared_limit", declared.stoppedBy === "declared_limit", declared.stoppedBy);
+
+    // create_link-style refusal on the second tile: one sustained stream stands.
+    const refused = await measureParallelCapacity({
+      candidates: [
+        { name: "Good", resolve: async () => ({ url: urlFor(1), error: null }) },
+        { name: "Refused", resolve: async () => ({ url: null, error: "HTTP 458", httpStatus: 458 }) },
+      ],
+      paceMs: 0,
+      sampleMs: 2000,
+      timeoutMs: 5000,
+    });
+    check("a 458 at tile 2 leaves maxSustained at 1", refused.maxSustained === 1 && refused.stoppedBy === "portal_refusal", refused.summary);
+
+    // No candidates at all: honestly unmeasured.
+    const none = await measureParallelCapacity({ candidates: [], paceMs: 0 });
+    check("no candidates is unmeasured, not zero", !none.measured && none.maxSustained === null && none.stoppedBy === "no_channels");
+
+    // Pre-aborted signal: honestly unmeasured.
+    const controller = new AbortController();
+    controller.abort();
+    const aborted = await measureParallelCapacity({ candidates, paceMs: 0, signal: controller.signal });
+    check("pre-aborted ramp is unmeasured", !aborted.measured && aborted.stoppedBy === "aborted");
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 }
 
 // ============================================================================

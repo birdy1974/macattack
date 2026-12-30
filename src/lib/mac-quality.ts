@@ -56,6 +56,13 @@ import {
 } from "@/lib/thumbnail-report";
 import { detectLabelMismatch } from "@/lib/label-mismatch";
 import { pMapLimit } from "@/lib/parallel";
+import {
+  measureParallelCapacity,
+  formatParallelStreams,
+  DEFAULT_PARALLEL_PACE_MS,
+  DEFAULT_PARALLEL_SAMPLE_MS,
+  type ParallelStreamCapacity,
+} from "@/lib/parallel-streams";
 import { redactProxy, type ProxyConfig } from "@/lib/proxy";
 
 // ============================================================================
@@ -94,6 +101,14 @@ export interface MacQualityCheckOptions {
   checkCatchUp?: boolean;
   /** Parallel channel probes (default 2, clamped 1–4). */
   concurrency?: number;
+  /** Portal-declared max connections (account_info). Honoured as the probe budget. */
+  declaredMaxConnections?: number | string | null;
+  /** Run the parallel-stream capacity ramp (default true). */
+  parallelStreams?: boolean;
+  /** Pacing between stream opens (default 600 ms) — prevents account locks. */
+  parallelPaceMs?: number;
+  /** Media sample window per concurrent ramp step (default 3000 ms). */
+  parallelSampleMs?: number;
 }
 
 export interface MacQualityChannelResult {
@@ -167,6 +182,8 @@ export interface MacStreamQualityReport {
   genreGroups: GenreGroupSummary[];
   catchUp: CatchUpVerification;
   thumbnails: MacThumbnailReport;
+  /** Parallel simultaneous streams this MAC/portal actually sustained. */
+  parallelStreams: ParallelStreamCapacity | null;
   aggregate: MacQualityAggregate;
   notes: string[];
   limitations: string[];
@@ -331,6 +348,7 @@ export async function checkMacStreamQuality(
       ? `Only the watch-listed channels were sampled (${sampleMs / 1000} s each) — peak-hour congestion and future outages are not covered.`
       : `Only ${channelsToProbe} channel(s) were sampled (${sampleMs / 1000} s each) — peak-hour congestion and future outages are not covered.`,
     "Stream URLs are stored with session tokens removed; re-checking requires a fresh create_link.",
+    "Parallel stream capacity is a short, paced 1→4 simultaneous-play probe of distinct channels from the scanner host; a portal could still throttle longer sessions, another device or peak-hour viewing.",
   ];
 
   const serialNumber = computeSerialNumber(options.mac, options.serverPath);
@@ -594,6 +612,40 @@ export async function checkMacStreamQuality(
 
   limitations.push("Catch-up is a bounded spot check across up to 3 advertised channels in different genres from the fetched catalogue. An archive-specific URL returning media does not prove the broadcast time or content, nor the full advertised retention.");
 
+  // ── parallel stream capacity (OwnTV multiview-style simultaneous tiles) ───
+  // Measure how many live streams this one MAC can hold open *at the same
+  // time*. Paced one open at a time, capped by the portal's declared limit
+  // when known, and stopped immediately on a 458/429 or bitrate degradation.
+  let parallel: ParallelStreamCapacity | null = null;
+  if (options.parallelStreams !== false && list.channels.length > 0) {
+    const seen = new Set<string>();
+    const ordered = [...selection, ...list.channels].filter((channel) => {
+      const key = channel.cmd || channel.id || channel.name;
+      if (!key || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+    const candidates = ordered.slice(0, 8).map((channel) => ({
+      name: channel.name,
+      resolve: async () => {
+        const link = await stalkerResolveStream(clientOptions, handshake.token as string, channel, channel.raw);
+        return { url: link.url, error: link.error, httpStatus: link.statusCode ?? null };
+      },
+    }));
+    parallel = await measureParallelCapacity({
+      candidates,
+      declaredMax: options.declaredMaxConnections,
+      paceMs: options.parallelPaceMs ?? DEFAULT_PARALLEL_PACE_MS,
+      sampleMs: options.parallelSampleMs ?? DEFAULT_PARALLEL_SAMPLE_MS,
+      headers: { "X-User-Agent": "Model: MAG250; Link: WiFi" },
+      proxy: options.proxy ?? null,
+      timeoutMs: Math.max(options.timeoutMs ?? 8000, 8000),
+      maxBytesPerProbe: options.maxBytesPerProbe,
+      signal: options.signal,
+    });
+    notes.push(`Parallel streams: ${parallel.summary}`);
+  }
+
   // ── aggregate ─────────────────────────────────────────────────────────────
   const aggregate = aggregateChannels(channels);
   aggregate.labelMismatches = channels.filter((channel) => channel.labelMismatch).length;
@@ -633,6 +685,7 @@ export async function checkMacStreamQuality(
     genreGroups,
     catchUp,
     thumbnails: await summariseThumbnails(thumbnailsEnabled, captureThumbnails, thumbnails),
+    parallelStreams: parallel,
     aggregate,
     notes,
     limitations,
@@ -776,6 +829,7 @@ function emptyReport(
       bytesRead: 0,
       error: notes[0] ?? null,
     },
+    parallelStreams: null,
     aggregate: {
       firstByteMsMedian: null,
       firstByteMsMax: null,
@@ -810,6 +864,12 @@ export function formatMacQualityLog(report: MacStreamQualityReport): Array<{ lev
       level: "warning",
       message: `Stream quality check: no channel could be measured (${report.notes[0] ?? "unknown reason"})`,
     });
+    if (report.parallelStreams?.measured) {
+      lines.push({
+        level: "info",
+        message: `Parallel streams: ${formatParallelStreams(report.parallelStreams)}`,
+      });
+    }
     return lines;
   }
 
@@ -841,6 +901,16 @@ export function formatMacQualityLog(report: MacStreamQualityReport): Array<{ lev
       (aggregate.labelMismatches > 0 ? ` · ${aggregate.labelMismatches} mislabeled` : ""),
   });
 
+  if (report.parallelStreams) {
+    const parallel = report.parallelStreams;
+    lines.push({
+      level: parallel.throttled || parallel.stoppedBy === "degradation" ? "warning" : "success",
+      message: `Parallel streams: ${formatParallelStreams(parallel)} (paced ${parallel.paceMs} ms between opens, ${(parallel.sampleMs / 1000).toFixed(0)}s concurrent sample)`,
+    });
+    for (const note of parallel.notes.slice(1, 3)) {
+      lines.push({ level: "info", message: `  • ${note}` });
+    }
+  }
   if (aggregate.headroomSummary) lines.push({ level: "info", message: aggregate.headroomSummary });
   if (report.tooling.ffmpeg.available) {
     lines.push({ level: "info", message: `ffmpeg picture checks available (${report.tooling.ffmpeg.version ?? "unknown version"})` });

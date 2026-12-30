@@ -74,6 +74,9 @@ function flatten(report: MacStreamQualityReport) {
     qualityFirstByteMs: report.aggregate.firstByteMsMedian,
     qualityCheckedAt: new Date(report.measuredAt),
     qualityReport: report,
+    qualityParallelStreams: report.parallelStreams?.measured ? report.parallelStreams.maxSustained : null,
+    qualityParallelStreamsTested: report.parallelStreams?.target ?? null,
+    qualityParallelProbe: report.parallelStreams ?? null,
   };
 }
 
@@ -298,6 +301,7 @@ export async function POST(request: NextRequest) {
       thumbnails: body.thumbnails !== false,
       checkCatchUp: body.catchUp !== false,
       concurrency: 2,
+      declaredMaxConnections: row.result.maxConnections,
     });
 
     const flat = flatten(report);

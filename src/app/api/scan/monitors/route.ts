@@ -251,6 +251,7 @@ async function runMonitorCheck(args: {
       pictureChecks: true,
       thumbnails: false,
       concurrency: 2,
+      declaredMaxConnections: result.maxConnections,
     });
     await persistMonitorOutcome(monitor, result, report, checkedAt, args.proxyPool);
     return null;
@@ -337,6 +338,9 @@ async function persistMonitorOutcome(
       report.aggregate.labelMismatches > 0 ? `${report.aggregate.labelMismatches} channel(s) mislabeled` : null,
     qualityThroughputCv: measuredChannel?.probe?.throughputCoefficientOfVariation ?? null,
     qualityGenreSummary: report.genreGroups,
+    qualityParallelStreams: report.parallelStreams?.measured ? report.parallelStreams.maxSustained : null,
+    qualityParallelStreamsTested: report.parallelStreams?.target ?? null,
+    qualityParallelProbe: report.parallelStreams ?? null,
   });
 
   await db
